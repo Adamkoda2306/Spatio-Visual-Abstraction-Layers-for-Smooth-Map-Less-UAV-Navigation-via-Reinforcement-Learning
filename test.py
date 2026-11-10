@@ -18,6 +18,7 @@ Usage:
 import argparse
 import glob
 import os
+import re
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -108,9 +109,22 @@ def plot_trajectory(trajectory, goal, save_path="trajectory.png"):
     print(f"Saved trajectory plot to {save_path}")
 
 
+def apply_common_config(args):
+    """Apply CLI overrides to config *before* the env/model are used."""
+    if args.alpha is not None:
+        config.ALPHA_SMOOTH = args.alpha
+    config.ENABLE_SAFETY_SHIELD = bool(args.shield)
+    config.LIVE_VIEW = bool(args.live_view)
+    if args.random_goal:
+        config.FIXED_GOAL = None
+
+
 def rollout_mode(args):
+    apply_common_config(args)
     env = AirSimUAVEnv()
     model = load_model(args.model, args.algo)
+    print(f"alpha={config.ALPHA_SMOOTH}, shield={config.ENABLE_SAFETY_SHIELD}, "
+          f"deterministic={not args.stochastic}, fixed_goal={config.FIXED_GOAL}")
 
     goal = None
     if args.goal_x is not None and args.goal_y is not None and args.goal_z is not None:
@@ -120,7 +134,7 @@ def rollout_mode(args):
     results = []
     for ep in range(args.episodes):
         print(f"--- Episode {ep + 1}/{args.episodes} ---")
-        results.append(run_episode(env, model, goal=goal))
+        results.append(run_episode(env, model, deterministic=not args.stochastic, goal=goal))
 
     success_rate = np.mean([r["success"] for r in results])
     collision_rate = np.mean([r["collided"] for r in results])
@@ -136,12 +150,13 @@ def rollout_mode(args):
     print(f"Mean episode length: {mean_steps:.1f}")
     print(f"Mean velocity oscillation: {mean_osc:.4f}")
 
-    plot_trajectory(results[-1]["trajectory"], env._goal)
+    plot_trajectory(results[-1]["trajectory"], env._goal, save_path=args.plot_path)
     env.close()
 
 
 def alpha_sweep_mode(args):
     """Reproduces Table 2 / Fig. 4-6 for a fixed trained model family."""
+    apply_common_config(args)
     env = AirSimUAVEnv()
     alphas = args.alphas
     rows = []
@@ -153,7 +168,7 @@ def alpha_sweep_mode(args):
             print(f"[skip] no model found for alpha={alpha} at {model_path}")
             continue
         model = load_model(model_path, args.algo)
-        results = [run_episode(env, model, verbose=False) for _ in range(args.episodes)]
+        results = [run_episode(env, model, deterministic=not args.stochastic, verbose=False) for _ in range(args.episodes)]
 
         rows.append(dict(
             alpha=alpha,
@@ -192,18 +207,23 @@ def alpha_sweep_mode(args):
 
 def compare_mode(args):
     """Reproduces Fig. 8: episode length vs training checkpoint for PPO and TRPO."""
+    apply_common_config(args)
     env = AirSimUAVEnv()
 
     plt.figure(figsize=(8, 5))
     for algo, pattern in [("ppo", args.ppo_glob), ("trpo", args.trpo_glob)]:
-        checkpoints = sorted(glob.glob(pattern))
+        checkpoints = sorted(glob.glob(pattern, recursive=True))
         steps_x, ep_len_y = [], []
         for ckpt in checkpoints:
+            m = re.search(r"alpha([0-9.]+?)_", os.path.basename(ckpt))
+            if m:  # use the alpha the checkpoint was trained with
+                config.ALPHA_SMOOTH = float(m.group(1))
             model = load_model(ckpt, algo)
-            results = [run_episode(env, model, verbose=False) for _ in range(args.episodes)]
+            results = [run_episode(env, model, deterministic=not args.stochastic, verbose=False) for _ in range(args.episodes)]
             ep_len_y.append(np.mean([r["steps"] for r in results]))
             base = os.path.basename(ckpt)
-            digits = "".join(c for c in base if c.isdigit())
+            m = re.search(r"_(\d+)_steps", base)
+            digits = m.group(1) if m else ""
             steps_x.append(int(digits) if digits else len(steps_x))
         if steps_x:
             order = np.argsort(steps_x)
@@ -224,15 +244,22 @@ def main():
     parser.add_argument("--mode", choices=["rollout", "alpha_sweep", "compare"], default="rollout")
     parser.add_argument("--model", type=str, help="path to a trained model .zip (rollout mode)")
     parser.add_argument("--model_template", type=str,
-                         default=os.path.join(config.MODEL_DIR, "ppo_uav_final_alpha{alpha}.zip"),
+                         default=os.path.join(config.MODEL_DIR, "latest-real-rl", "best", "ppo_uav_final_alpha{alpha}.zip"),
                          help="path template with {alpha} placeholder (alpha_sweep mode)")
     parser.add_argument("--algo", choices=list(ALGOS.keys()), default="ppo")
     parser.add_argument("--episodes", type=int, default=5)
+    parser.add_argument("--alpha", type=float, default=None,
+                         help="ALPHA_SMOOTH used in training (rollout/compare); defaults to config.ALPHA_SMOOTH")
+    parser.add_argument("--stochastic", action="store_true", help="sample actions instead of deterministic policy")
+    parser.add_argument("--shield", action="store_true", help="enable the safety shield during evaluation")
+    parser.add_argument("--live_view", action="store_true", help="show the live occupancy HUD")
+    parser.add_argument("--random_goal", action="store_true", help="ignore config.FIXED_GOAL; sample random goals")
+    parser.add_argument("--plot_path", type=str, default="trajectory.png", help="rollout trajectory image path")
     parser.add_argument("--goal_x", type=float, default=None, help="fixed goal X (NED, meters), rollout mode")
     parser.add_argument("--goal_y", type=float, default=None, help="fixed goal Y (NED, meters), rollout mode")
     parser.add_argument("--goal_z", type=float, default=None, help="fixed goal Z (NED, meters, negative=up), rollout mode")
     parser.add_argument("--alphas", type=float, nargs="+", default=[0.001, 0.005, 0.01, 0.05, 0.1])
-    parser.add_argument("--ppo_glob", type=str, default=os.path.join(config.MODEL_DIR, "ppo_uav_alpha*_*_steps.zip"))
+    parser.add_argument("--ppo_glob", type=str, default=os.path.join(config.MODEL_DIR, "latest-real-rl", "best", "ppo_uav_alpha*_*_steps.zip"))
     parser.add_argument("--trpo_glob", type=str, default=os.path.join(config.MODEL_DIR, "trpo_uav_alpha*_*_steps.zip"))
     args = parser.parse_args()
 
