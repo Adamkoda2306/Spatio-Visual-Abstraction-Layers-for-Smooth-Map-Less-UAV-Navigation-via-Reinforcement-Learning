@@ -15,7 +15,6 @@ import math
 import numpy as np
 
 import config
-from occupancy import frontal_and_global_occupancy
 
 
 def yaw_alignment_error_deg(current_yaw_deg: float, dx: float, dy: float) -> float:
@@ -37,7 +36,6 @@ def compute_reward(
     dy: float,
     action: np.ndarray,           # this step's raw [v_forward,v_lateral,yaw_rate] action, in [-1,1]
     prev_action: np.ndarray,      # previous step's raw action (zeros on the first step)
-    occupancy_grid: np.ndarray,   # 5x5 matrix G (logged only, not rewarded)
     collided: bool,
     timed_out: bool,
     dt: float = config.ACTION_DURATION,  # measured seconds since the previous sensor read
@@ -85,7 +83,6 @@ def compute_reward(
 
     total = r_progress + r_obs + r_yaw + r_jerk + r_time + r_terminal
 
-    o_front, o_global = frontal_and_global_occupancy(occupancy_grid)
     info = dict(
         r_progress=r_progress,
         r_obs=r_obs,
@@ -93,8 +90,6 @@ def compute_reward(
         r_jerk=r_jerk,
         r_time=r_time,
         r_terminal=r_terminal,
-        o_front=o_front,
-        o_global=o_global,
         e_theta=e_theta,
     )
     return total, info

@@ -1,8 +1,8 @@
 """
-Gymnasium environment wrapping AirSim (AirSimNH, Multirotor mode) that implements
-the spatio-visual navigation pipeline from Section 3 of the paper:
+Gymnasium environment wrapping AirSim (AirSimNH, Multirotor mode) for LiDAR
+navigation:
 
-  camera -> U-Net -> 5x5 occupancy compression -> 28-dim state
+LiDAR sectors -> LiDAR-only state
   -> continuous velocity action -> exponential command smoothing -> AirSim execution
   -> bounded reward (reward.py)
 
@@ -12,12 +12,8 @@ Altitude is held automatically by the Eq. 13 cruise-altitude controller
 (vz = -(z + H_MAX)), so the policy only has to learn the 3 navigation axes
 the paper actually optimizes over.
 
-Perception is dual-sensor: the camera/U-Net occupancy grid (Eq. 3-5) gives a
-wide-FOV, semantic read of where free space and obstacles roughly are; the
-LiDAR sensor (lidar.py) gives real metric range in meters for how close the
-nearest obstacle actually is. Both feed the state; LiDAR range also feeds
-the reward (reward.py). The optional safety shield (config.ENABLE_SAFETY_SHIELD,
-OFF by default) is the only thing that can alter the policy's executed action.
+Perception uses only the LiDAR sensor. Its sector ranges feed the policy
+state, reward, and optional LiDAR safety shield.
 
 Goal: pass an explicit (x, y, z) NED destination via the constructor, via
 `reset(options={"goal": (x, y, z)})`, or via config.FIXED_GOAL. If none is
@@ -28,15 +24,12 @@ import math
 import time
 
 import numpy as np
-import cv2
 import gymnasium as gym
 from gymnasium import spaces
 
 import airsim
 
 import config
-from unet import ObstaclePerceptionModule
-from occupancy import pool_to_grid, flatten_grid, avoidance_steer
 from reward import compute_reward
 import live_view
 import lidar as lidar_mod
@@ -45,8 +38,7 @@ import lidar as lidar_mod
 class AirSimUAVEnv(gym.Env):
     metadata = {"render_modes": []}
 
-    def __init__(self, ip=config.AIRSIM_IP, vehicle_name=config.VEHICLE_NAME,
-                 perception=None, goal=None):
+    def __init__(self, ip=config.AIRSIM_IP, vehicle_name=config.VEHICLE_NAME, goal=None):
         super().__init__()
 
         self.vehicle_name = vehicle_name
@@ -55,7 +47,6 @@ class AirSimUAVEnv(gym.Env):
         self.client.enableApiControl(True, self.vehicle_name)
         self.client.armDisarm(True, self.vehicle_name)
 
-        self.perception = perception or ObstaclePerceptionModule()
 
         # explicit goal takes precedence over config.FIXED_GOAL, both take
         # precedence over the per-episode random sampling done in reset()
@@ -76,9 +67,6 @@ class AirSimUAVEnv(gym.Env):
         self._last_pos = np.array(config.START_POSITION, dtype=np.float32)
         self._prev_dist = None
         self._step_count = 0
-        self._last_grid = np.zeros((config.OCC_GRID, config.OCC_GRID), dtype=np.float32)
-        self._danger_ema = 0.0
-        self._steer_ema = 0.0
         self._last_lidar_closeness = np.zeros(config.LIDAR_NUM_SECTORS, dtype=np.float32)
         self._last_lidar_ranges = np.full(config.LIDAR_NUM_SECTORS, config.LIDAR_MAX_RANGE, dtype=np.float32)
         self._danger_ema_l = 0.0
@@ -129,8 +117,6 @@ class AirSimUAVEnv(gym.Env):
         self._prev_action = np.zeros(config.ACTION_DIM, dtype=np.float32)
         self._vz_smooth = 0.0
         self._step_count = 0
-        self._danger_ema = 0.0
-        self._steer_ema = 0.0
         self._danger_ema_l = 0.0
         self._steer_ema_l = 0.0
         self.trajectory = []
@@ -144,16 +130,14 @@ class AirSimUAVEnv(gym.Env):
         dx, dy, dz = self._relative_target(pos)
         self._prev_dist = math.sqrt(dx ** 2 + dy ** 2)
 
-        grid = self._get_occupancy_grid()
-        self._last_grid = grid
         lidar_closeness, lidar_ranges = self._get_lidar_data()
         self._last_lidar_closeness = lidar_closeness
         self._last_lidar_ranges = lidar_ranges
         body_velocity = self._get_body_velocity(yaw_deg)
-        obs = self._build_state(grid, dx, dy, dz, lidar_closeness, yaw_deg, body_velocity, self._cmd_smooth)
+        obs = self._build_state(dx, dy, dz, lidar_closeness, yaw_deg, body_velocity, self._cmd_smooth)
         self.trajectory.append(pos.copy())
 
-        self._show_live_view(grid, yaw_deg, dx, dy, 0.0, self._prev_dist)
+        self._show_live_view(lidar_closeness, yaw_deg, dx, dy, 0.0, self._prev_dist)
 
         return obs.astype(np.float32), {}
 
@@ -212,9 +196,6 @@ class AirSimUAVEnv(gym.Env):
         dx, dy, dz = self._relative_target(pos)
         d_curr = math.sqrt(dx ** 2 + dy ** 2)
 
-        grid = self._get_occupancy_grid()
-        self._last_grid = grid
-
         # Fresh LiDAR reading for this step's state/reward.
         lidar_closeness, lidar_ranges = self._get_lidar_data()
         self._last_lidar_closeness = lidar_closeness
@@ -223,7 +204,7 @@ class AirSimUAVEnv(gym.Env):
 
         body_velocity = self._get_body_velocity(yaw_deg)
 
-        obs = self._build_state(grid, dx, dy, dz, lidar_closeness, yaw_deg, body_velocity, self._cmd_smooth)
+        obs = self._build_state(dx, dy, dz, lidar_closeness, yaw_deg, body_velocity, self._cmd_smooth)
 
         collision_info = self.client.simGetCollisionInfo(vehicle_name=self.vehicle_name)
         collided = bool(collision_info.has_collided and collision_info.time_stamp != self._collision_baseline_ts)
@@ -241,7 +222,6 @@ class AirSimUAVEnv(gym.Env):
             dy=dy,
             action=action,
             prev_action=self._prev_action,
-            occupancy_grid=grid,
             collided=collided,
             timed_out=timed_out,
             dt=dt,
@@ -264,32 +244,22 @@ class AirSimUAVEnv(gym.Env):
         if collided:
             info["collision_object"] = collision_info.object_name
 
-        self._show_live_view(grid, yaw_deg, dx, dy, exec_lateral, d_curr)
+        self._show_live_view(lidar_closeness, yaw_deg, dx, dy, exec_lateral, d_curr)
 
         return obs.astype(np.float32), float(reward), terminated, truncated, info
 
     def _apply_safety_shield(self, exec_forward, exec_lateral):
-        """Optional perception-driven shield (config.ENABLE_SAFETY_SHIELD):
+        """Optional LiDAR-driven shield (config.ENABLE_SAFETY_SHIELD):
         brakes and steers the *executed* command toward free space using the
-        previous step's U-Net grid and LiDAR closeness. Never enable during
+        previous step's LiDAR closeness. Never enable during
         RL training -- the rollout buffer keeps the policy's raw action, so
         shield rescues get credited to actions that would have crashed."""
-        # danger/steer are EMA-smoothed across steps: a raw per-frame U-Net
-        # reading is noisy and reacting to every blip makes the drone shake.
-        raw_steer, raw_danger = avoidance_steer(self._last_grid)
-        self._danger_ema += config.AVOID_EMA_ALPHA * (raw_danger - self._danger_ema)
-        self._steer_ema += config.AVOID_EMA_ALPHA * (raw_steer - self._steer_ema)
-
         raw_steer_l, raw_danger_l = lidar_mod.steer_from_closeness(self._last_lidar_closeness)
         self._danger_ema_l += config.AVOID_EMA_ALPHA * (raw_danger_l - self._danger_ema_l)
         self._steer_ema_l += config.AVOID_EMA_ALPHA * (raw_steer_l - self._steer_ema_l)
 
-        # Worse of the two danger readings; steering favors LiDAR.
-        danger = max(self._danger_ema, self._danger_ema_l)
-        steer_lr = (
-            config.LIDAR_STEER_WEIGHT * self._steer_ema_l
-            + (1.0 - config.LIDAR_STEER_WEIGHT) * self._steer_ema
-        )
+        danger = self._danger_ema_l
+        steer_lr = self._steer_ema_l
 
         if danger > config.AVOID_DANGER_THRESHOLD:
             severity = min(1.0, (danger - config.AVOID_DANGER_THRESHOLD) / (1.0 - config.AVOID_DANGER_THRESHOLD))
@@ -314,14 +284,12 @@ class AirSimUAVEnv(gym.Env):
             pass
         live_view.close()
 
-    def _show_live_view(self, grid, yaw_deg, dx, dy, exec_lateral, distance):
-        """Update the live occupancy-map HUD (live_view.py): marks the grid
-        column the goal bearing projects onto ("GOAL") and the column the
-        currently executed command is steering toward ("GOING")."""
+    def _show_live_view(self, closeness, yaw_deg, dx, dy, exec_lateral, distance):
+        """Update the LiDAR sector HUD with the goal and executed direction."""
         bearing_deg = (math.degrees(math.atan2(dy, dx)) - yaw_deg + 180.0) % 360.0 - 180.0
-        goal_col, goal_visible = live_view.goal_bearing_to_grid_col(bearing_deg)
-        action_col = (exec_lateral + 1.0) / 2.0 * (config.OCC_GRID - 1)
-        live_view.show(grid, goal_col, goal_visible, action_col, distance, self._step_count)
+        goal_sector, goal_visible = live_view.goal_bearing_to_sector(bearing_deg)
+        action_sector = (exec_lateral + 1.0) / 2.0 * (config.LIDAR_NUM_SECTORS - 1)
+        live_view.show(closeness, goal_sector, goal_visible, action_sector, distance, self._step_count)
 
     # ------------------------------------------------------------------
     # Helpers
@@ -360,21 +328,6 @@ class AirSimUAVEnv(gym.Env):
         drel = self._goal - pos  # Eq. 6
         return float(drel[0]), float(drel[1]), float(drel[2])
 
-    def _get_rgb_image(self):
-        raw = self.client.simGetImage(config.CAMERA_NAME, airsim.ImageType.Scene, vehicle_name=self.vehicle_name)
-        if raw is None:
-            return np.zeros((config.IMG_SIZE, config.IMG_SIZE, 3), dtype=np.uint8)
-        png = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
-        if png is None:
-            return np.zeros((config.IMG_SIZE, config.IMG_SIZE, 3), dtype=np.uint8)
-        return cv2.cvtColor(png, cv2.COLOR_BGR2RGB)
-
-    def _get_occupancy_grid(self):
-        rgb = self._get_rgb_image()
-        prob_map = self.perception.predict(rgb)  # Eq. 3
-        grid = pool_to_grid(prob_map)             # Eq. 4
-        return grid
-
     def _get_lidar_data(self):
         """Reads the LiDAR sensor and returns (closeness, ranges_m):
         closeness is an (LIDAR_NUM_SECTORS,) array in [0,1] (0=clear,
@@ -386,8 +339,7 @@ class AirSimUAVEnv(gym.Env):
         closeness = lidar_mod.closeness_from_ranges(ranges_m)
         return closeness, ranges_m
 
-    def _build_state(self, grid, dx, dy, dz, lidar_closeness, yaw_deg, body_velocity, cmd_smooth):
-        v_visual = flatten_grid(grid)  # Eq. 5, 25-dim
+    def _build_state(self, dx, dy, dz, lidar_closeness, yaw_deg, body_velocity, cmd_smooth):
         yaw_rad = math.radians(yaw_deg)
         heading = np.array([math.sin(yaw_rad), math.cos(yaw_rad)], dtype=np.float32)
         goal_rel = np.clip(np.array([dx, dy, dz], dtype=np.float32) / config.GOAL_OBS_SCALE, -1.0, 1.0)
@@ -396,7 +348,6 @@ class AirSimUAVEnv(gym.Env):
         goal_bearing = np.array([bearing / math.pi], dtype=np.float32)
         vel_norm = np.clip(np.asarray(body_velocity, dtype=np.float32) / config.V_MAX, -1.0, 1.0)
         return np.concatenate([
-            v_visual,                                   # 25: camera/U-Net occupancy (Eq. 5)
             goal_rel,                                    # 3:  relative target displacement (Eq. 6), scaled to [-1,1]
             goal_bearing,                                # 1:  goal bearing relative to heading, [-1,1]
             lidar_closeness.astype(np.float32),          # 7:  LiDAR per-sector closeness

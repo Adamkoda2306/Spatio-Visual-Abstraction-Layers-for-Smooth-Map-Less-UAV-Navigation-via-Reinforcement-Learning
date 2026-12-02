@@ -1,13 +1,7 @@
 """
 Processing for the AirSim LiDAR sensor ("LidarSensor1" in settings.json):
-raw point cloud -> per-sector minimum range. Complements the camera/U-Net
-occupancy grid (occupancy.py), which only sees a 2D RGB obstacle-probability
-field with no notion of actual distance in meters. The camera stays
-responsible for *where* free space is (wide FOV, semantic road/vegetation/
-building understanding via the trained U-Net); LiDAR is responsible for
-*how far away* the nearest obstacle actually is, straight from ray returns --
-a far more direct and reliable signal than an obstacle-probability heatmap
-for deciding how urgently to brake or steer.
+raw point cloud -> per-sector minimum range -> normalized closeness features.
+This is the navigation policy's sole obstacle-perception input.
 """
 
 import numpy as np
@@ -73,14 +67,14 @@ def sector_ranges(points: np.ndarray, num_sectors: int = None,
 def closeness_from_ranges(ranges_m: np.ndarray, max_range: float = None) -> np.ndarray:
     """Converts per-sector meter ranges into a [0,1] 'closeness' value
     (0 = clear/far, 1 = right on top of something), matching the semantic
-    scale the camera-based occupancy grid and safety shield already use."""
+    closeness value used by the LiDAR-only policy and safety shield."""
     max_range = max_range if max_range is not None else config.LIDAR_MAX_RANGE
     return 1.0 - np.clip(ranges_m / max_range, 0.0, 1.0)
 
 
 def steer_from_closeness(closeness: np.ndarray):
     """
-    LiDAR counterpart to occupancy.avoidance_steer: returns (steer_lr,
+    Returns (steer_lr,
     danger) from the per-sector closeness values alone.
         steer_lr: in [-1,1], positive = steer right (danger weighted left).
         danger:   in [0,1], how close the nearest ranged obstacle is.
@@ -103,7 +97,7 @@ def steer_from_closeness(closeness: np.ndarray):
 
 def frontal_and_global_range(ranges_m: np.ndarray, max_range: float = None):
     """
-    Mirrors occupancy.frontal_and_global_occupancy, but in real meters:
+    Returns ranges in real meters:
     returns (front_min_m, global_min_m) -- the minimum range in the central
     (frontal) third of the sectors, and over all sectors.
     """

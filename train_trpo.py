@@ -1,5 +1,5 @@
 """
-Train a TRPO policy (sb3-contrib) over the compact 28-dim spatio-visual
+Train a TRPO policy (sb3-contrib) over the compact LiDAR-only
 state space produced by airsim_env.AirSimUAVEnv (Section 3.4, Eq. 15: KL
 trust-region constraint).
 

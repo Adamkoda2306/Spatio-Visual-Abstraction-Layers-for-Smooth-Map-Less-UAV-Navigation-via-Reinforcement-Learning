@@ -252,7 +252,7 @@ def main():
                          help="ALPHA_SMOOTH used in training (rollout/compare); defaults to config.ALPHA_SMOOTH")
     parser.add_argument("--stochastic", action="store_true", help="sample actions instead of deterministic policy")
     parser.add_argument("--shield", action="store_true", help="enable the safety shield during evaluation")
-    parser.add_argument("--live_view", action="store_true", help="show the live occupancy HUD")
+    parser.add_argument("--live_view", action="store_true", help="show the live LiDAR sector HUD")
     parser.add_argument("--random_goal", action="store_true", help="ignore config.FIXED_GOAL; sample random goals")
     parser.add_argument("--plot_path", type=str, default="trajectory.png", help="rollout trajectory image path")
     parser.add_argument("--goal_x", type=float, default=None, help="fixed goal X (NED, meters), rollout mode")

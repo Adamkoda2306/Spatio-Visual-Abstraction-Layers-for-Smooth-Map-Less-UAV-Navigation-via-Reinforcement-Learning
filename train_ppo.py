@@ -1,6 +1,6 @@
 """
 Train a PPO policy (sb3-contrib RecurrentPPO, i.e. PPO + an LSTM) over the
-compact spatio-visual + LiDAR state space (config.STATE_DIM) produced by
+compact LiDAR-only state space (config.STATE_DIM) produced by
 airsim_env.AirSimUAVEnv (Section 3.4, Eq. 14).
 
 The LSTM gives the policy "memory": its hidden state carries information
