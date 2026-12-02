@@ -27,6 +27,13 @@ def make_env(goal=None):
     env = AirSimUAVEnv(goal=goal)
     return Monitor(env)
 
+def linear_schedule(initial_value: float, final_value: float = 0.0):
+    """Linearly anneal a hyperparameter (e.g. learning rate) over training,
+    as a function of the fraction of training remaining (1.0 -> 0.0)."""
+    def schedule(progress_remaining: float) -> float:
+        return final_value + progress_remaining * (initial_value - final_value)
+    return schedule
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -37,16 +44,23 @@ def main():
     parser.add_argument("--goal_x", type=float, default=None, help="fixed training goal X (NED, meters)")
     parser.add_argument("--goal_y", type=float, default=None, help="fixed training goal Y (NED, meters)")
     parser.add_argument("--goal_z", type=float, default=None, help="fixed training goal Z (NED, meters, negative=up)")
+    parser.add_argument("--fixed_goal", action="store_true",
+                         help="train toward config.FIXED_GOAL instead of sampling a new random goal every episode")
     args = parser.parse_args()
 
     config.ALPHA_SMOOTH = args.alpha
+
+    if not args.fixed_goal:
+        config.FIXED_GOAL = None  # random goals by default; explicit --goal_* still wins
 
     goal = None
     if args.goal_x is not None and args.goal_y is not None and args.goal_z is not None:
         goal = (args.goal_x, args.goal_y, args.goal_z)
         print(f"Training toward fixed goal: {goal}")
+    elif config.FIXED_GOAL is not None:
+        print(f"Training toward config.FIXED_GOAL: {config.FIXED_GOAL}")
     else:
-        print("No fixed goal given — sampling a random goal each episode.")
+        print("Random goal sampled each episode.")
 
     os.makedirs(config.LOG_DIR, exist_ok=True)
     os.makedirs(config.MODEL_DIR, exist_ok=True)
@@ -59,9 +73,9 @@ def main():
         model = TRPO(
             "MlpPolicy",
             env,
-            learning_rate=1e-3,
+            learning_rate=linear_schedule(3e-4, 1e-5),
             n_steps=2048,
-            batch_size=128,
+            batch_size=256,
             gamma=0.99,
             gae_lambda=0.95,
             target_kl=0.01,          # Eq. 15, trust-region bound delta
@@ -77,7 +91,8 @@ def main():
         save_path=config.MODEL_DIR,
         name_prefix=f"trpo_uav_alpha{args.alpha}",
     )
-    episode_log_cb = EpisodeLogCallback()
+    episode_log_cb = EpisodeLogCallback(
+        best_model_path=os.path.join(config.MODEL_DIR, f"trpo_uav_best_alpha{args.alpha}.zip"))
     callback = CallbackList([checkpoint_cb, episode_log_cb])
 
     model.learn(total_timesteps=args.timesteps, callback=callback, tb_log_name="trpo")
