@@ -164,6 +164,6 @@ FIXED_GOAL = [-32.57, -164.56, -0.26] # IIITS
 # --------------------------------------------------------------------------
 # Training
 # --------------------------------------------------------------------------
-LOG_DIR = os.path.join(os.path.dirname(__file__), "logs")
-MODEL_DIR = os.path.join(os.path.dirname(__file__), "models")
+LOG_DIR = os.path.join(os.path.dirname(__file__), "logs/lidar-only")
+MODEL_DIR = os.path.join(os.path.dirname(__file__), "models/lidar-only")
 TOTAL_TIMESTEPS = 1_000_000
