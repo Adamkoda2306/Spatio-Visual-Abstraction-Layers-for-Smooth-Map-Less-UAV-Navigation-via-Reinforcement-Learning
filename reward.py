@@ -4,11 +4,10 @@ Bounded, continuous reward over the paper's body-frame velocity action
 
     R = r_progress + r_obs + r_yaw + r_jerk + r_time + r_terminal
 
-Every per-step term is bounded (r_progress in [-1, 1], r_obs in [-2, 0],
-r_yaw in [-0.1, 0], r_jerk and r_time tiny), and the terminal payouts are
-+100 / -60 / -60, so an episode return stays in a range a value head can
-actually fit. Obstacle avoidance is learned by the policy itself from this
-signal -- there is no heuristic shield term and no one-off milestone payouts.
+Every per-step term is bounded (r_progress in [-1, 1], r_obs in [-3, 0],
+r_yaw in [-0.1, 0], r_jerk and r_time small). Terminal payouts are +100 for
+success, -120 for collision, and -60 for timeout. The LiDAR shield is a
+separate deterministic action transform applied before AirSim execution.
 """
 
 import math
@@ -45,11 +44,12 @@ def compute_reward(
     """Returns (total_reward, info_dict)."""
 
     # --- Progress toward the goal ---
-    # Distance closed this step, normalized by the farthest the UAV can move
-    # in the elapsed step time (V_MAX * dt), so it lies in [-1, 1]. dt is the
-    # measured time between sensor reads, since real-time steps vary in length.
-    max_step = config.V_MAX * max(dt, 1e-3)
-    r_progress = float(np.clip((d_prev - d_curr) / max_step, -1.0, 1.0))
+    # Fixed distance scale prevents progress from paying almost +1 every
+    # timestep at normal flight speed. Across a <=110 m goal, accumulated
+    # positive progress is bounded near +11, below the collision penalty.
+    r_progress = float(np.clip(
+        (d_prev - d_curr) / config.PROGRESS_REWARD_SCALE, -1.0, 1.0
+    ))
 
     # --- Smooth LiDAR obstacle barrier ---
     # 0 beyond LIDAR_SAFE_DIST, growing linearly to -LIDAR_PENALTY_COEFF as the
@@ -74,10 +74,10 @@ def compute_reward(
 
     # --- Terminal constraints (Eq. 28) ---
     r_terminal = 0.0
-    if d_curr < config.SUCCESS_RADIUS:
-        r_terminal = config.R_SUCCESS
-    elif collided:
+    if collided:
         r_terminal = config.R_COLLISION
+    elif d_curr < config.SUCCESS_RADIUS:
+        r_terminal = config.R_SUCCESS
     elif timed_out:
         r_terminal = config.R_TIMEOUT
 

@@ -113,7 +113,8 @@ def apply_common_config(args):
     """Apply CLI overrides to config *before* the env/model are used."""
     if args.alpha is not None:
         config.ALPHA_SMOOTH = args.alpha
-    config.ENABLE_SAFETY_SHIELD = bool(args.shield)
+    if args.shield is not None:
+        config.ENABLE_SAFETY_SHIELD = args.shield
     config.LIVE_VIEW = bool(args.live_view)
     if args.random_goal:
         config.FIXED_GOAL = None
@@ -251,7 +252,10 @@ def main():
     parser.add_argument("--alpha", type=float, default=None,
                          help="ALPHA_SMOOTH used in training (rollout/compare); defaults to config.ALPHA_SMOOTH")
     parser.add_argument("--stochastic", action="store_true", help="sample actions instead of deterministic policy")
-    parser.add_argument("--shield", action="store_true", help="enable the safety shield during evaluation")
+    parser.add_argument("--shield", dest="shield", action="store_true", default=None,
+                        help="enable the LiDAR safety shield during evaluation")
+    parser.add_argument("--no-shield", dest="shield", action="store_false",
+                        default=None, help="disable the LiDAR safety shield during evaluation")
     parser.add_argument("--live_view", action="store_true", help="show the live LiDAR sector HUD")
     parser.add_argument("--random_goal", action="store_true", help="ignore config.FIXED_GOAL; sample random goals")
     parser.add_argument("--plot_path", type=str, default="trajectory.png", help="rollout trajectory image path")

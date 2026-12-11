@@ -53,9 +53,15 @@ def main():
     parser.add_argument("--goal_z", type=float, default=None, help="fixed training goal Z (NED, meters, negative=up)")
     parser.add_argument("--fixed_goal", action="store_true",
                          help="train toward config.FIXED_GOAL instead of sampling a new random goal every episode")
+    parser.add_argument("--safety-shield", action=argparse.BooleanOptionalAction,
+                        default=config.ENABLE_SAFETY_SHIELD,
+                        help="enable LiDAR braking/steering during training (default: enabled)")
     args = parser.parse_args()
 
     config.ALPHA_SMOOTH = args.alpha
+    config.ENABLE_SAFETY_SHIELD = args.safety_shield
+    print(f"LiDAR state dimension: {config.STATE_DIM}; safety shield: {config.ENABLE_SAFETY_SHIELD}; "
+          f"goal curriculum episodes: {config.GOAL_CURRICULUM_EPISODES}")
 
     if not args.fixed_goal:
         config.FIXED_GOAL = None  # random goals by default; explicit --goal_* still wins
@@ -80,10 +86,10 @@ def main():
         model = RecurrentPPO(
             "MlpLstmPolicy",
             env,
-            learning_rate=linear_schedule(3e-4, 1e-5),   # anneal LR instead of a fixed 3e-4 for the whole run
+            learning_rate=linear_schedule(1e-4, 1e-5),   # smaller updates to reduce the late-run regression in the logs
             n_steps=1024,             # >1 full episode (<=600 steps) per rollout, so fewer bootstrapped fragments
             batch_size=256,
-            n_epochs=10,
+            n_epochs=5,
             gamma=0.99,
             gae_lambda=0.95,
             clip_range=0.2,          # Eq. 14, epsilon = 0.2

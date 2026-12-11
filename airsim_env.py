@@ -61,12 +61,14 @@ class AirSimUAVEnv(gym.Env):
 
         self._goal = np.zeros(3, dtype=np.float32)
         self._cmd_smooth = np.zeros(config.ACTION_DIM, dtype=np.float32)  # [v_forward,v_lateral,yaw_rate]
+        self._executed_cmd = np.zeros(config.ACTION_DIM, dtype=np.float32)
         self._prev_action = np.zeros(config.ACTION_DIM, dtype=np.float32)
         self._vz_smooth = 0.0
         self._last_sense_time = time.perf_counter()  # wall-clock time of the previous sensor read
         self._last_pos = np.array(config.START_POSITION, dtype=np.float32)
         self._prev_dist = None
         self._step_count = 0
+        self._episode_count = 0
         self._last_lidar_closeness = np.zeros(config.LIDAR_NUM_SECTORS, dtype=np.float32)
         self._last_lidar_ranges = np.full(config.LIDAR_NUM_SECTORS, config.LIDAR_MAX_RANGE, dtype=np.float32)
         self._danger_ema_l = 0.0
@@ -79,6 +81,7 @@ class AirSimUAVEnv(gym.Env):
     # ------------------------------------------------------------------
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
+        self._episode_count += 1
 
         # takeoff/climb below need simulated time to run, so un-pause for the reset
         # sequence and re-pause at its end (see config.SYNC_STEPPING).
@@ -114,6 +117,7 @@ class AirSimUAVEnv(gym.Env):
         self._collision_baseline_ts = self.client.simGetCollisionInfo(vehicle_name=self.vehicle_name).time_stamp
 
         self._cmd_smooth = np.zeros(config.ACTION_DIM, dtype=np.float32)
+        self._executed_cmd = np.zeros(config.ACTION_DIM, dtype=np.float32)
         self._prev_action = np.zeros(config.ACTION_DIM, dtype=np.float32)
         self._vz_smooth = 0.0
         self._step_count = 0
@@ -130,11 +134,11 @@ class AirSimUAVEnv(gym.Env):
         dx, dy, dz = self._relative_target(pos)
         self._prev_dist = math.sqrt(dx ** 2 + dy ** 2)
 
-        lidar_closeness, lidar_ranges = self._get_lidar_data()
+        lidar_features, lidar_closeness, lidar_ranges = self._get_lidar_data()
         self._last_lidar_closeness = lidar_closeness
         self._last_lidar_ranges = lidar_ranges
         body_velocity = self._get_body_velocity(yaw_deg)
-        obs = self._build_state(dx, dy, dz, lidar_closeness, yaw_deg, body_velocity, self._cmd_smooth)
+        obs = self._build_state(dx, dy, dz, lidar_features, yaw_deg, body_velocity, self._executed_cmd)
         self.trajectory.append(pos.copy())
 
         self._show_live_view(lidar_closeness, yaw_deg, dx, dy, 0.0, self._prev_dist)
@@ -152,6 +156,10 @@ class AirSimUAVEnv(gym.Env):
         exec_forward, exec_lateral = float(self._cmd_smooth[0]), float(self._cmd_smooth[1])
         if config.ENABLE_SAFETY_SHIELD:
             exec_forward, exec_lateral = self._apply_safety_shield(exec_forward, exec_lateral)
+        self._executed_cmd = self._cmd_smooth.copy()
+        self._executed_cmd[0] = exec_forward
+        self._executed_cmd[1] = exec_lateral
+        shield_intervened = not np.allclose(self._executed_cmd, self._cmd_smooth, atol=1e-5)
 
         v_forward = exec_forward * config.V_MAX
         v_lateral = exec_lateral * config.V_MAX
@@ -197,14 +205,14 @@ class AirSimUAVEnv(gym.Env):
         d_curr = math.sqrt(dx ** 2 + dy ** 2)
 
         # Fresh LiDAR reading for this step's state/reward.
-        lidar_closeness, lidar_ranges = self._get_lidar_data()
+        lidar_features, lidar_closeness, lidar_ranges = self._get_lidar_data()
         self._last_lidar_closeness = lidar_closeness
         self._last_lidar_ranges = lidar_ranges
         lidar_front_m, lidar_global_m = lidar_mod.frontal_and_global_range(lidar_ranges)
 
         body_velocity = self._get_body_velocity(yaw_deg)
 
-        obs = self._build_state(dx, dy, dz, lidar_closeness, yaw_deg, body_velocity, self._cmd_smooth)
+        obs = self._build_state(dx, dy, dz, lidar_features, yaw_deg, body_velocity, self._executed_cmd)
 
         collision_info = self.client.simGetCollisionInfo(vehicle_name=self.vehicle_name)
         collided = bool(collision_info.has_collided and collision_info.time_stamp != self._collision_baseline_ts)
@@ -233,13 +241,14 @@ class AirSimUAVEnv(gym.Env):
         self._prev_action = action.copy()
         self.trajectory.append(pos.copy())
 
-        success = d_curr < config.SUCCESS_RADIUS
+        success = d_curr < config.SUCCESS_RADIUS and not collided
         terminated = bool(success or collided)
         truncated = bool(timed_out and not terminated)
 
         # "TimeLimit.truncated" makes SB3 bootstrap the value at a timeout
         # instead of treating it as a true terminal state.
         info.update(dict(success=success, collided=collided, timed_out=timed_out, distance=d_curr,
+                         shield_intervened=shield_intervened,
                          **{"TimeLimit.truncated": truncated}))
         if collided:
             info["collision_object"] = collision_info.object_name
@@ -251,9 +260,9 @@ class AirSimUAVEnv(gym.Env):
     def _apply_safety_shield(self, exec_forward, exec_lateral):
         """Optional LiDAR-driven shield (config.ENABLE_SAFETY_SHIELD):
         brakes and steers the *executed* command toward free space using the
-        previous step's LiDAR closeness. Never enable during
-        RL training -- the rollout buffer keeps the policy's raw action, so
-        shield rescues get credited to actions that would have crashed."""
+        previous step's LiDAR closeness. It acts as a deterministic transform from
+        the policy action to the command sent to AirSim; the executed command
+        is included in the next observation."""
         raw_steer_l, raw_danger_l = lidar_mod.steer_from_closeness(self._last_lidar_closeness)
         self._danger_ema_l += config.AVOID_EMA_ALPHA * (raw_danger_l - self._danger_ema_l)
         self._steer_ema_l += config.AVOID_EMA_ALPHA * (raw_steer_l - self._steer_ema_l)
@@ -300,7 +309,12 @@ class AirSimUAVEnv(gym.Env):
 
     def _sample_goal(self):
         angle = np.random.uniform(0, 2 * math.pi)
-        radius = np.random.uniform(config.GOAL_SAMPLING_RADIUS_MIN, config.GOAL_SAMPLING_RADIUS_MAX)
+        curriculum = min(1.0, self._episode_count / max(1, config.GOAL_CURRICULUM_EPISODES))
+        radius_min = (config.GOAL_CURRICULUM_START_MIN
+                      + curriculum * (config.GOAL_SAMPLING_RADIUS_MIN - config.GOAL_CURRICULUM_START_MIN))
+        radius_max = (config.GOAL_CURRICULUM_START_MAX
+                      + curriculum * (config.GOAL_SAMPLING_RADIUS_MAX - config.GOAL_CURRICULUM_START_MAX))
+        radius = np.random.uniform(radius_min, radius_max)
         gx = config.START_POSITION[0] + radius * math.cos(angle)
         gy = config.START_POSITION[1] + radius * math.sin(angle)
         gz = -config.H_MAX
@@ -329,17 +343,16 @@ class AirSimUAVEnv(gym.Env):
         return float(drel[0]), float(drel[1]), float(drel[2])
 
     def _get_lidar_data(self):
-        """Reads the LiDAR sensor and returns (closeness, ranges_m):
-        closeness is an (LIDAR_NUM_SECTORS,) array in [0,1] (0=clear,
-        1=very close), for the state vector; ranges_m is the same data in
-        real meters, for the reward/safety-shield metric-distance logic."""
+        """Return elevation-aware state features plus horizontal safety ranges."""
         lidar_data = self.client.getLidarData(lidar_name=config.LIDAR_NAME, vehicle_name=self.vehicle_name)
         points = lidar_mod.parse_point_cloud(lidar_data.point_cloud)
-        ranges_m = lidar_mod.sector_ranges(points)
+        range_grid = lidar_mod.sector_range_grid(points)
+        ranges_m = range_grid.min(axis=0)
+        features = lidar_mod.closeness_from_ranges(range_grid).reshape(-1)
         closeness = lidar_mod.closeness_from_ranges(ranges_m)
-        return closeness, ranges_m
+        return features, closeness, ranges_m
 
-    def _build_state(self, dx, dy, dz, lidar_closeness, yaw_deg, body_velocity, cmd_smooth):
+    def _build_state(self, dx, dy, dz, lidar_features, yaw_deg, body_velocity, cmd_smooth):
         yaw_rad = math.radians(yaw_deg)
         heading = np.array([math.sin(yaw_rad), math.cos(yaw_rad)], dtype=np.float32)
         goal_rel = np.clip(np.array([dx, dy, dz], dtype=np.float32) / config.GOAL_OBS_SCALE, -1.0, 1.0)
@@ -350,7 +363,7 @@ class AirSimUAVEnv(gym.Env):
         return np.concatenate([
             goal_rel,                                    # 3:  relative target displacement (Eq. 6), scaled to [-1,1]
             goal_bearing,                                # 1:  goal bearing relative to heading, [-1,1]
-            lidar_closeness.astype(np.float32),          # 7:  LiDAR per-sector closeness
+            lidar_features.astype(np.float32),           # 63: per-sector closeness in three elevation bands
             heading,                                     # 2:  sin(yaw), cos(yaw)
             vel_norm,                                    # 3:  measured body velocity, normalized
             np.asarray(cmd_smooth, dtype=np.float32),    # 3:  current smoothed command

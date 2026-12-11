@@ -27,13 +27,14 @@ class EpisodeLogCallback(BaseCallback):
     def __init__(self, verbose=0, bucket_size=50, log_dir=None, best_model_path=None):
         super().__init__(verbose)
         self.best_model_path = best_model_path
-        self._best_success_rate = -1.0
+        self._best_safety_score = float("-inf")
         self._reward_parts = {}  # env_idx -> running per-episode sum of each r_* reward component
         self.episode_count = 0
         self.bucket_size = bucket_size
         self.log_dir = log_dir or config.LOG_DIR
 
         self._min_dist = {}  # env_idx -> running minimum distance this episode
+        self._shield_interventions = {}  # env_idx -> number of shielded commands this episode
         self._bucket = []    # list of dicts, one per episode, cleared every bucket_size
 
         os.makedirs(self.log_dir, exist_ok=True)
@@ -54,6 +55,8 @@ class EpisodeLogCallback(BaseCallback):
 
     def _on_step(self) -> bool:
         for idx, info in enumerate(self.locals.get("infos", [])):
+            if info.get("shield_intervened"):
+                self._shield_interventions[idx] = self._shield_interventions.get(idx, 0) + 1
             dist = info.get("distance")
             if dist is not None:
                 self._min_dist[idx] = min(self._min_dist.get(idx, dist), dist)
@@ -77,11 +80,13 @@ class EpisodeLogCallback(BaseCallback):
             success = bool(info.get("success"))
             collided = bool(info.get("collided"))
             timed_out = bool(info.get("timed_out"))
+            shield_interventions = self._shield_interventions.pop(idx, 0)
 
             print(f"Episode {self.episode_count}, Reward: {episode['r']:.2f}, Steps: {episode['l']}")
             print(f"Final distance: {final_dist:.2f} m, Minimum distance: {min_dist:.2f} m")
             print(f"STATUS => SUCCESS: {success}, COLLISION: {collided}, TIMEOUT: {timed_out}"
                   + (f", HIT: {info['collision_object']}" if collided and info.get("collision_object") else ""))
+            print(f"LiDAR shield interventions: {shield_interventions}")
             print()
 
             self._append_csv(self._episode_csv_path, [
@@ -121,11 +126,13 @@ class EpisodeLogCallback(BaseCallback):
             f"{mean_final:.4f}", f"{mean_min:.4f}",
         ])
 
-        # keep the best 50-episode window so a later collapse can't lose it
-        if self.best_model_path and success_rate > self._best_success_rate:
-            self._best_success_rate = success_rate
+        # Prefer windows that succeed while explicitly penalizing collisions.
+        # This retains a useful checkpoint when later PPO updates regress.
+        safety_score = success_rate - 0.25 * collision_rate
+        if self.best_model_path and safety_score > self._best_safety_score:
+            self._best_safety_score = safety_score
             self.model.save(self.best_model_path)
-            print(f"New best success rate {success_rate:.0f}% -> saved {self.best_model_path}")
+            print(f"New best safety score {safety_score:.1f} -> saved {self.best_model_path}")
 
         self._bucket.clear()
 

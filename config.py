@@ -8,7 +8,10 @@ import os
 # LiDAR points are reduced to horizontal sectors by lidar.py. The policy
 # sees sector closeness plus goal, heading, velocity, and command state.
 LIDAR_NAME = "LidarSensor1"
-LIDAR_NUM_SECTORS = 7            # horizontal angular bins across the sensor's FOV, left -> right
+LIDAR_NUM_SECTORS = 21           # horizontal angular bins across the sensor's FOV, left -> right
+LIDAR_VERTICAL_BANDS = 3         # upper, center, and lower point-cloud slices
+LIDAR_VERTICAL_FOV_DEG = 20.0    # absolute upper/lower elevation configured in settings.json
+LIDAR_VERTICAL_SPLIT_DEG = 7.0   # center band is +/- this angle from horizontal
 LIDAR_HFOV_DEG = 180.0           # matches settings.json HorizontalFOVStart/End (-90..90)
 LIDAR_MAX_RANGE = 20.0           # meters; no return (or a return beyond this) counts as fully clear
 
@@ -40,7 +43,7 @@ ACTION_DIM = 3
 #    3  current smoothed command [v_forward,v_lateral,yaw_rate], in [-1,1] --
 #       lets the policy "remember" what it's already commanding without
 #       relying purely on the LSTM's hidden state for that
-STATE_DIM = 3 + 1 + LIDAR_NUM_SECTORS + 2 + 3 + ACTION_DIM
+STATE_DIM = 3 + 1 + LIDAR_NUM_SECTORS * LIDAR_VERTICAL_BANDS + 2 + 3 + ACTION_DIM
 
 # --------------------------------------------------------------------------
 # Physical UAV motion constraints (Eq. 10-13)
@@ -59,16 +62,15 @@ ALPHA_SMOOTH = 0.1    # first-order low-pass EMA responsiveness coefficient
 # --------------------------------------------------------------------------
 # Reward shaping constants (Section 4)
 #
-# Deliberately small and bounded: per-step reward stays within roughly
-# [-3, +1.2] and a whole episode return within roughly [-60, +250], so the
-# critic's value targets stay well-scaled. (The previous multi-band version
-# let returns span -78,000..+5,000, which blew the value loss up into the
-# millions and let max_grad_norm clip the actor's updates to nothing.)
+# Reward terms use bounded progress, LiDAR risk, alignment, jerk, and terminal
+# components. The collision penalty is deliberately larger than the maximum
+# direct-goal progress reward to remove the incentive to trade crashes for
+# rapid travel.
 # --------------------------------------------------------------------------
 R_TIME = -0.01                # per-step decay, encourages reaching the goal quickly
 R_SUCCESS = 100.0
-R_COLLISION = -60.0         # must outweigh progress banked en route, or a late crash still nets positive
-R_TIMEOUT = -60.0           # same as a collision: stalling short of the goal must not beat trying (progress banked en route is ~+100)
+R_COLLISION = -120.0        # collision penalty outweighs bounded total progress return
+R_TIMEOUT = -60.0           # timeout remains a strong failure signal while less severe than collision
 SUCCESS_RADIUS = 2.0          # meters
 MAX_EPISODE_STEPS = 600        # shorter episodes -> more terminal-reward samples per training budget
 YAW_ALIGN_COEFF = 0.1         # r_yaw = -coeff * |heading error| / 180, in [-coeff, 0]; a pure cost, so just
@@ -81,9 +83,10 @@ JERK_COEFF = 0.15             # r_jerk = -coeff * ||a_t - a_{t-1}||: penalizes c
 # Replaces earlier stacked danger bands, which dropped the reward
 # off a cliff (-10/-25/-60 and -10/-30/-80 per step) instead of giving the
 # policy a gradient to follow away from obstacles.
-LIDAR_SAFE_DIST = 6.0
-LIDAR_PENALTY_COEFF = 2.0
+LIDAR_SAFE_DIST = 14.0
+LIDAR_PENALTY_COEFF = 3.0
 LIDAR_SIDE_WEIGHT = 0.5      # side/rear sectors count half as much as the frontal sectors
+PROGRESS_REWARD_SCALE = 10.0 # meters of distance closed for +1 progress reward
 
 # --------------------------------------------------------------------------
 # Observation scaling / altitude hold
@@ -100,21 +103,18 @@ VZ_MAX = 2.0
 VZ_ALPHA = 0.5   # light EMA on the vertical velocity command (1.0 = no filtering) to avoid bobbing
 
 # --------------------------------------------------------------------------
-# LiDAR-driven safety shield (airsim_env.py only -- does NOT touch the
-# reward function). When enabled it overrides the executed forward/lateral
-# command using the LiDAR danger signal, which is NOT what the policy
-# sampled -- PPO then credits the policy's raw action with the shielded
-# outcome (action substitution, an on-policy violation). Keep it OFF while
-# training; turn it on only for deployment/evaluation if you want a
-# hardware-safety wrapper (e.g. test.py experiments).
+# Deterministic LiDAR action filter used during training and evaluation.
+# Its executed forward/lateral command is part of the next observation; keep
+# it enabled for both training and deployment unless running an explicit
+# unshielded comparison.
 # --------------------------------------------------------------------------
 ENABLE_SAFETY_SHIELD = False
-AVOID_DANGER_THRESHOLD = 0.15   # normalized LiDAR closeness above which the shield starts engaging
-AVOID_DANGER_HARD = 0.55        # above this, forward velocity is cut almost to zero regardless of the curve below
-AVOID_STEER_GAIN = 1.5          # added lateral-velocity correction (toward free space) at full danger severity
-AVOID_BRAKE_GAIN = 0.9          # fraction of forward velocity cut at full danger severity
+AVOID_DANGER_THRESHOLD = 0.10   # engage when an obstacle is within about 18 m
+AVOID_DANGER_HARD = 0.40        # near 12 m, cut forward speed almost to zero
+AVOID_STEER_GAIN = 1.25         # added lateral-velocity correction toward less occupied sectors
+AVOID_BRAKE_GAIN = 1.0           # full reduction at full danger severity
 AVOID_STEER_SIGN = 1.0          # flip to -1.0 if the drone is observed steering toward obstacles instead of away
-AVOID_EMA_ALPHA = 0.35          # smooths the per-frame danger/steer signal before it drives the shield, so
+AVOID_EMA_ALPHA = 0.65          # faster response while retaining modest sensor smoothing
                                 # sensor noise doesn't jerk lateral/forward output step to step
 
 # --------------------------------------------------------------------------
@@ -153,6 +153,9 @@ COMMAND_HOLD_DURATION = 5.0
 START_POSITION = (0.0, 0.0, -H_MAX)
 GOAL_SAMPLING_RADIUS_MIN = 40.0
 GOAL_SAMPLING_RADIUS_MAX = 110.0
+GOAL_CURRICULUM_EPISODES = 600  # gradually expand from short to full-range goals
+GOAL_CURRICULUM_START_MIN = 20.0
+GOAL_CURRICULUM_START_MAX = 35.0
 
 # Fixed deployment goal, e.g. (25.0, -40.0, -15.0) in NED meters (z negative = up).
 # train_ppo.py ignores this by default and samples random goals (pass --fixed_goal to use it);

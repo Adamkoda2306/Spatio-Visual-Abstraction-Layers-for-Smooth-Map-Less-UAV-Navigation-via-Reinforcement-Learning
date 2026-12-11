@@ -1,7 +1,8 @@
 """
 Processing for the AirSim LiDAR sensor ("LidarSensor1" in settings.json):
-raw point cloud -> per-sector minimum range -> normalized closeness features.
-This is the navigation policy's sole obstacle-perception input.
+raw point cloud -> 3 x 21 elevation/azimuth minimum-range grid -> normalized
+closeness features. This is the navigation policy's sole obstacle-perception
+input. A separate horizontal minimum is retained for braking and reward logic.
 """
 
 import numpy as np
@@ -25,43 +26,53 @@ def parse_point_cloud(raw_point_cloud) -> np.ndarray:
     return pts.reshape(-1, 3)
 
 
-def sector_ranges(points: np.ndarray, num_sectors: int = None,
-                   hfov_deg: float = None, max_range: float = None) -> np.ndarray:
+def sector_range_grid(points: np.ndarray, num_sectors: int = None,
+                      hfov_deg: float = None, max_range: float = None) -> np.ndarray:
     """
-    Bins the point cloud's horizontal bearings into `num_sectors` angular
-    bins spanning the sensor's horizontal FOV (left -> right) and returns,
-    for each sector, the minimum horizontal range in meters (capped at
-    max_range). A sector with no returns is reported as fully clear
-    (max_range) -- "nothing detected within range" is the normal, expected
-    reading for open space, not a missing-data case.
+    Return minimum horizontal range for each elevation band and azimuth
+    sector. The three elevation bands are upper, center, and lower relative
+    to the vehicle. Missing returns are filled with max_range.
     """
     num_sectors = num_sectors or config.LIDAR_NUM_SECTORS
     hfov_deg = hfov_deg if hfov_deg is not None else config.LIDAR_HFOV_DEG
     max_range = max_range if max_range is not None else config.LIDAR_MAX_RANGE
 
-    ranges = np.full(num_sectors, max_range, dtype=np.float32)
+    bands = config.LIDAR_VERTICAL_BANDS
+    ranges = np.full((bands, num_sectors), max_range, dtype=np.float32)
     if points.shape[0] == 0:
         return ranges
 
     x, y = points[:, 0], points[:, 1]
+    z = points[:, 2]
     horiz_range = np.sqrt(x ** 2 + y ** 2)
     bearing_deg = np.degrees(np.arctan2(y, x))  # 0 = straight ahead, + = right
+    elevation_deg = np.degrees(np.arctan2(z, np.maximum(horiz_range, 1e-6)))
 
     half_fov = hfov_deg / 2.0
-    in_fov = (bearing_deg >= -half_fov) & (bearing_deg <= half_fov) & (horiz_range > 0.05)
+    in_fov = ((bearing_deg >= -half_fov) & (bearing_deg <= half_fov)
+              & (elevation_deg >= -config.LIDAR_VERTICAL_FOV_DEG)
+              & (elevation_deg <= config.LIDAR_VERTICAL_FOV_DEG)
+              & (horiz_range > 0.05))
     if not np.any(in_fov):
         return ranges
 
     bearing_deg = bearing_deg[in_fov]
+    elevation_deg = elevation_deg[in_fov]
     horiz_range = np.clip(horiz_range[in_fov], 0.0, max_range)
 
-    edges = np.linspace(-half_fov, half_fov, num_sectors + 1)
-    sector_idx = np.clip(np.digitize(bearing_deg, edges) - 1, 0, num_sectors - 1)
-    for i in range(num_sectors):
-        in_sector = horiz_range[sector_idx == i]
-        if in_sector.size > 0:
-            ranges[i] = float(in_sector.min())
+    sector_idx = np.floor((bearing_deg + half_fov) * num_sectors / hfov_deg).astype(int)
+    sector_idx = np.clip(sector_idx, 0, num_sectors - 1)
+    split = config.LIDAR_VERTICAL_SPLIT_DEG
+    band_idx = np.where(elevation_deg < -split, 0,
+                        np.where(elevation_deg > split, bands - 1, 1))
+    np.minimum.at(ranges, (band_idx, sector_idx), horiz_range)
     return ranges
+
+
+def sector_ranges(points: np.ndarray, num_sectors: int = None,
+                  hfov_deg: float = None, max_range: float = None) -> np.ndarray:
+    """Return the nearest range per horizontal sector across all heights."""
+    return sector_range_grid(points, num_sectors, hfov_deg, max_range).min(axis=0)
 
 
 def closeness_from_ranges(ranges_m: np.ndarray, max_range: float = None) -> np.ndarray:
